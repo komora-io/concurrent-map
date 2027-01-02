@@ -269,6 +269,8 @@ pub struct CasFailure<V> {
     pub returned_new_value: Option<V>,
 }
 
+type ParentHint<K, V, const FANOUT: usize> = (NodeView<K, V, FANOUT>, usize);
+
 #[derive(Debug)]
 struct NodeView<K, V, const FANOUT: usize>
 where
@@ -855,7 +857,7 @@ where
     {
         let mut guard = self.ebr.pin();
         let end = LeafSearch::Eq(key);
-        let current_back = self.inner.leaf_for_key(end, &mut guard);
+        let (current_back, back_parent) = self.inner.leaf_and_parent_for_key(end, &mut guard);
 
         // fast path
         if let Some((k, v)) = current_back.leaf().get_less_than_or_equal(key) {
@@ -873,6 +875,7 @@ where
             range: (Bound::Unbounded, Bound::Included(key)),
             current,
             current_back,
+            back_parent,
             next_index: 0,
             next_index_from_back: 0,
             q: std::marker::PhantomData,
@@ -1374,7 +1377,9 @@ where
         let mut guard = self.ebr.pin();
 
         let current = self.inner.leaf_for_key(LeafSearch::Eq(&K::MIN), &mut guard);
-        let current_back = self.inner.leaf_for_key(LeafSearch::Max, &mut guard);
+        let (current_back, back_parent) = self
+            .inner
+            .leaf_and_parent_for_key(LeafSearch::Max, &mut guard);
         let next_index_from_back = 0;
 
         Iter {
@@ -1384,6 +1389,7 @@ where
             range: std::ops::RangeFull,
             next_index: 0,
             current_back,
+            back_parent,
             next_index_from_back,
             q: std::marker::PhantomData,
         }
@@ -1459,7 +1465,7 @@ where
         };
 
         let current = self.inner.leaf_for_key(LeafSearch::Eq(start), &mut guard);
-        let current_back = self.inner.leaf_for_key(end, &mut guard);
+        let (current_back, back_parent) = self.inner.leaf_and_parent_for_key(end, &mut guard);
 
         Iter {
             guard,
@@ -1467,6 +1473,7 @@ where
             range,
             current,
             current_back,
+            back_parent,
             next_index: 0,
             next_index_from_back: 0,
             q: std::marker::PhantomData,
@@ -1719,8 +1726,136 @@ pub struct Iter<
     current: NodeView<K, V, FANOUT>,
     next_index: usize,
     current_back: NodeView<K, V, FANOUT>,
+    back_parent: Option<ParentHint<K, V, FANOUT>>,
     next_index_from_back: usize,
     q: std::marker::PhantomData<&'a Q>,
+}
+
+impl<'a, K, V, const FANOUT: usize, const LOCAL_GC_BUFFER_SIZE: usize, R, Q>
+    Iter<'a, K, V, FANOUT, LOCAL_GC_BUFFER_SIZE, R, Q>
+where
+    K: 'static + Clone + Minimum + Ord + Send + Sync,
+    V: 'static + Clone + Send + Sync,
+    R: std::ops::RangeBounds<Q>,
+    K: Borrow<Q>,
+    Q: ?Sized + PartialEq + Ord,
+{
+    #[cold]
+    #[inline(never)]
+    fn advance_front(&mut self) -> bool {
+        let Some(next_ptr) = self.current.next else {
+            return false;
+        };
+
+        if !self
+            .range
+            .contains(self.current.hi.as_ref().unwrap().borrow())
+        {
+            // we have reached the end of our range
+            return false;
+        }
+
+        if let Some(next_current) = next_ptr.node_view(&mut self.guard) {
+            // we were able to take the fast path by following the sibling pointer
+
+            // it's possible that nodes were merged etc... so we need to make sure
+            // that we make forward progress
+            self.next_index = next_current
+                .leaf()
+                .iter()
+                .position(|(k, _v)| k >= self.current.hi.as_ref().unwrap())
+                .unwrap_or(0);
+
+            self.current = next_current;
+            true
+        } else if let Some(ref hi) = self.current.hi {
+            // we have to take the slow path by traversing the
+            // map due to a concurrent merge that deleted the
+            // right sibling. we are protected from a use after
+            // free of the ID itself due to holding an ebr Guard
+            // on the Iter struct, holding a barrier against re-use.
+            let next_current = self
+                .inner
+                .leaf_for_key(LeafSearch::Eq(hi.borrow()), &mut self.guard);
+
+            // it's possible that nodes were merged etc... so we need to make sure
+            // that we make forward progress
+            self.next_index = next_current
+                .leaf()
+                .iter()
+                .position(|(k, _v)| k >= hi)
+                .unwrap_or(0);
+            self.current = next_current;
+            true
+        } else {
+            panic!("somehow hit a node that has a next but not a hi key");
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn advance_back(&mut self) -> bool {
+        loop {
+            if !self.range.contains(self.current_back.lo.borrow()) || self.current_back.lo == K::MIN
+            {
+                // finished
+                return false;
+            }
+
+            let mut fast_prev = None;
+            if let Some((ref parent, ref mut parent_idx)) = self.back_parent {
+                if let Some(prev_idx) = parent_idx.checked_sub(1) {
+                    if let Some((_, prev_ptr)) = parent.index().get_index(prev_idx) {
+                        if let Some(view) = prev_ptr.node_view(&mut self.guard) {
+                            if view.is_leaf()
+                                && !view.is_merging
+                                && view.merging_child.is_none()
+                                && !view.should_merge()
+                                && view.lo < self.current_back.lo
+                                && view
+                                    .hi
+                                    .as_ref()
+                                    .is_some_and(|hi| hi >= &self.current_back.lo)
+                            {
+                                *parent_idx = prev_idx;
+                                fast_prev = Some(view);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let next_current_back = if let Some(view) = fast_prev {
+                view
+            } else {
+                let (view, parent_hint) = self.inner.leaf_and_parent_for_key(
+                    LeafSearch::Lt(self.current_back.lo.borrow()),
+                    &mut self.guard,
+                );
+                self.back_parent = parent_hint;
+                view
+            };
+            assert!(next_current_back.lo != self.current_back.lo);
+
+            self.next_index_from_back =
+                if next_current_back.hi.as_ref() == Some(&self.current_back.lo) {
+                    0
+                } else {
+                    next_current_back
+                        .leaf()
+                        .iter()
+                        .rev()
+                        .position(|(k, _v)| k < &self.current_back.lo)
+                        .unwrap_or(0)
+                };
+
+            self.current_back = next_current_back;
+
+            if !self.current_back.leaf().is_empty() {
+                return true;
+            }
+        }
+    }
 }
 
 impl<'a, K, V, const FANOUT: usize, const LOCAL_GC_BUFFER_SIZE: usize, R, Q> Iterator
@@ -1734,59 +1869,16 @@ where
 {
     type Item = (K, V);
 
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         loop {
             if let Some((k, v)) = self.current.leaf().get_index(self.next_index) {
                 // iterate over current cached b+ tree leaf node
                 self.next_index += 1;
-                if !self.range.contains(k.borrow()) {
-                    // we might hit this on the first iteration
-                    continue;
+                if self.range.contains(k.borrow()) {
+                    return Some((k.clone(), v.clone()));
                 }
-                return Some((k.clone(), v.clone()));
-            } else if let Some(next_ptr) = self.current.next {
-                if !self
-                    .range
-                    .contains(self.current.hi.as_ref().unwrap().borrow())
-                {
-                    // we have reached the end of our range
-                    return None;
-                }
-                if let Some(next_current) = next_ptr.node_view(&mut self.guard) {
-                    // we were able to take the fast path by following the sibling pointer
-
-                    // it's possible that nodes were merged etc... so we need to make sure
-                    // that we make forward progress
-                    self.next_index = next_current
-                        .leaf()
-                        .iter()
-                        .position(|(k, _v)| k >= self.current.hi.as_ref().unwrap())
-                        .unwrap_or(0);
-
-                    self.current = next_current;
-                } else if let Some(ref hi) = self.current.hi {
-                    // we have to take the slow path by traversing the
-                    // map due to a concurrent merge that deleted the
-                    // right sibling. we are protected from a use after
-                    // free of the ID itself due to holding an ebr Guard
-                    // on the Iter struct, holding a barrier against re-use.
-                    let next_current = self
-                        .inner
-                        .leaf_for_key(LeafSearch::Eq(hi.borrow()), &mut self.guard);
-
-                    // it's possible that nodes were merged etc... so we need to make sure
-                    // that we make forward progress
-                    self.next_index = next_current
-                        .leaf()
-                        .iter()
-                        .position(|(k, _v)| k >= hi)
-                        .unwrap_or(0);
-                    self.current = next_current;
-                } else {
-                    panic!("somehow hit a node that has a next but not a hi key");
-                }
-            } else {
-                // end of the collection
+            } else if !self.advance_front() {
                 return None;
             }
         }
@@ -1802,47 +1894,22 @@ where
     K: Borrow<Q>,
     Q: ?Sized + PartialEq + Ord,
 {
+    #[inline]
     fn next_back(&mut self) -> Option<Self::Item> {
         loop {
-            if self.next_index_from_back >= self.current_back.leaf().len() {
-                if !self.range.contains(self.current_back.lo.borrow())
-                    || self.current_back.lo == K::MIN
-                {
-                    // finished
+            let leaf = self.current_back.leaf();
+            if self.next_index_from_back >= leaf.len() {
+                if !self.advance_back() {
                     return None;
                 }
-
-                let next_current_back = self.inner.leaf_for_key(
-                    LeafSearch::Lt(self.current_back.lo.borrow()),
-                    &mut self.guard,
-                );
-                assert!(next_current_back.lo != self.current_back.lo);
-
-                self.next_index_from_back = next_current_back
-                    .leaf()
-                    .iter()
-                    .rev()
-                    .position(|(k, _v)| k < &self.current_back.lo)
-                    .unwrap_or(0);
-
-                self.current_back = next_current_back;
-
-                if self.current_back.leaf().is_empty() {
-                    continue;
-                }
+                continue;
             }
 
-            let offset_to_return = self.current_back.leaf().len() - (1 + self.next_index_from_back);
-            let (k, v) = self
-                .current_back
-                .leaf()
-                .get_index(offset_to_return)
-                .unwrap();
+            let offset_to_return = leaf.len() - (1 + self.next_index_from_back);
+            let (k, v) = leaf.get_index(offset_to_return).unwrap();
 
             self.next_index_from_back += 1;
-            if !self.range.contains(k.borrow()) {
-                continue;
-            } else {
+            if self.range.contains(k.borrow()) {
                 return Some((k.clone(), v.clone()));
             }
         }
@@ -2098,7 +2165,32 @@ where
         K: Borrow<Q>,
         Q: Ord + ?Sized,
     {
+        self.leaf_for_key_inner::<Q, false>(search, guard).0
+    }
+
+    fn leaf_and_parent_for_key<'a, Q>(
+        &'a self,
+        search: LeafSearch<&Q>,
+        guard: &mut Guard<'a, Deferred<K, V, FANOUT>, LOCAL_GC_BUFFER_SIZE>,
+    ) -> (NodeView<K, V, FANOUT>, Option<ParentHint<K, V, FANOUT>>)
+    where
+        K: Borrow<Q>,
+        Q: Ord + ?Sized,
+    {
+        self.leaf_for_key_inner::<Q, true>(search, guard)
+    }
+
+    fn leaf_for_key_inner<'a, Q, const TRACK_PARENT: bool>(
+        &'a self,
+        search: LeafSearch<&Q>,
+        guard: &mut Guard<'a, Deferred<K, V, FANOUT>, LOCAL_GC_BUFFER_SIZE>,
+    ) -> (NodeView<K, V, FANOUT>, Option<ParentHint<K, V, FANOUT>>)
+    where
+        K: Borrow<Q>,
+        Q: Ord + ?Sized,
+    {
         let mut parent_cursor_opt: Option<NodeView<K, V, FANOUT>> = None;
+        let mut parent_child_idx: Option<usize> = None;
         let mut cursor = self.root(guard);
         let mut root_cursor = NodeView {
             ptr: cursor.ptr,
@@ -2109,6 +2201,7 @@ where
             ($reason:expr) => {
                 // println!("resetting because of {:?}", $reason);
                 parent_cursor_opt = None;
+                parent_child_idx = None;
                 cursor = self.root(guard);
                 root_cursor = NodeView {
                     ptr: cursor.ptr,
@@ -2242,6 +2335,9 @@ where
                         }
                     }
 
+                    if TRACK_PARENT {
+                        parent_child_idx = None;
+                    }
                     cursor = rhs;
                     continue;
                 }
@@ -2264,19 +2360,36 @@ where
 
             // go down the tree
             let index = cursor.index();
-            let child_ptr = match search {
-                LeafSearch::Eq(k) => index.get_less_than_or_equal(k).unwrap().1,
-                LeafSearch::Lt(k) => {
-                    // Lt looks for a node with lo < K and hi >= K
-                    // so we find the first child with a lo key > K and
-                    // return its left sibling
-                    index.get_less_than(k).unwrap().1
-                }
-                LeafSearch::Max => {
-                    index
-                        .get_index(index.len().checked_sub(1).unwrap())
-                        .unwrap()
-                        .1
+            let child_ptr = if TRACK_PARENT {
+                let (child_idx, ptr) = match search {
+                    LeafSearch::Eq(k) => {
+                        index_last_matching(index, |entry| entry.borrow() <= k).unwrap()
+                    }
+                    LeafSearch::Lt(k) => {
+                        index_last_matching(index, |entry| entry.borrow() < k).unwrap()
+                    }
+                    LeafSearch::Max => {
+                        let last = index.len().checked_sub(1).unwrap();
+                        (last, index.get_index(last).unwrap().1)
+                    }
+                };
+                parent_child_idx = Some(child_idx);
+                ptr
+            } else {
+                match search {
+                    LeafSearch::Eq(k) => index.get_less_than_or_equal(k).unwrap().1,
+                    LeafSearch::Lt(k) => {
+                        // Lt looks for a node with lo < K and hi >= K
+                        // so we find the first child with a lo key > K and
+                        // return its left sibling
+                        index.get_less_than(k).unwrap().1
+                    }
+                    LeafSearch::Max => {
+                        index
+                            .get_index(index.len().checked_sub(1).unwrap())
+                            .unwrap()
+                            .1
+                    }
                 }
             };
 
@@ -2291,7 +2404,45 @@ where
         #[cfg(feature = "timing")]
         self.record_timing(before.elapsed());
 
-        cursor
+        let parent_hint = if TRACK_PARENT {
+            match (parent_cursor_opt, parent_child_idx) {
+                (Some(parent), Some(idx)) => Some((parent, idx)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        (cursor, parent_hint)
+    }
+}
+
+fn index_last_matching<K, V, F, const FANOUT: usize>(
+    map: &StackMap<K, V, FANOUT>,
+    pred: F,
+) -> Option<(usize, V)>
+where
+    K: Ord,
+    V: Copy,
+    F: Fn(&K) -> bool,
+{
+    let mut size = map.len();
+    if size == 0 {
+        return None;
+    }
+    let mut base = 0_usize;
+    while size > 1 {
+        let half = size / 2;
+        let mid = base + half;
+        let (k, _) = map.get_index(mid)?;
+        base = if pred(k) { mid } else { base };
+        size -= half;
+    }
+    let (k, v) = map.get_index(base)?;
+    if pred(k) {
+        Some((base, *v))
+    } else {
+        None
     }
 }
 
@@ -2671,6 +2822,29 @@ fn basic_map() {
     for i in 0..=n {
         assert_eq!(map.get(&i), Some(i), "failed to get key {i}");
     }
+}
+
+#[test]
+fn index_last_matching_boundaries() {
+    let mut map = StackMap::<u64, u64, 8>::new();
+    assert_eq!(index_last_matching(&map, |k| *k <= 10), None);
+
+    for k in [10_u64, 20, 30, 40, 50] {
+        map.insert(k, k * 10);
+    }
+
+    assert_eq!(index_last_matching(&map, |k| *k <= 5), None);
+    assert_eq!(index_last_matching(&map, |k| *k <= 10), Some((0, 100)));
+    assert_eq!(index_last_matching(&map, |k| *k <= 25), Some((1, 200)));
+    assert_eq!(index_last_matching(&map, |k| *k <= 30), Some((2, 300)));
+    assert_eq!(index_last_matching(&map, |k| *k <= 50), Some((4, 500)));
+    assert_eq!(index_last_matching(&map, |k| *k <= 99), Some((4, 500)));
+
+    assert_eq!(index_last_matching(&map, |k| *k < 10), None);
+    assert_eq!(index_last_matching(&map, |k| *k < 11), Some((0, 100)));
+    assert_eq!(index_last_matching(&map, |k| *k < 30), Some((1, 200)));
+    assert_eq!(index_last_matching(&map, |k| *k < 50), Some((3, 400)));
+    assert_eq!(index_last_matching(&map, |k| *k < 51), Some((4, 500)));
 }
 
 #[test]
